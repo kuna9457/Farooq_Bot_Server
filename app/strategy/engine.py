@@ -62,7 +62,8 @@ def tick_evaluate(daily: pd.DataFrame, bars_all: pd.DataFrame, price: float, now
     hist = with_forming_bar(bars_all, price, now)
     out: dict = {"hist": hist, "res": None, "exit": False}
     if side and prep is not None:
-        out["res"] = evaluate(daily, hist, now.date(), side, p, prep)
+        f3_bars = completed_5m(bars_all, now) if p.filter3.wait_for_candle_close else None   # F3 only on closed candles
+        out["res"] = evaluate(daily, hist, now.date(), side, p, prep, f3_bars)
     if open_side:
         flip, _ = exit_signal_5m(hist.iloc[-300:], open_side, p.filter3)
         out["exit"] = bool(flip)

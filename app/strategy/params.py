@@ -10,8 +10,12 @@ class CEParams(BaseModel):
 
 
 class VPParams(BaseModel):
-    rows: int = 24
-    value_area_pct: float = 70.0
+    # same inputs as TradingView's Fixed Range Volume Profile (FRVP)
+    layout: Literal["rows", "ticks"] = "rows"      # Rows Layout: Number Of Rows | Ticks Per Row
+    rows: int = 24                                 # Row Size (number of rows, or ticks per row when layout = "ticks")
+    tick_size: float = 0.05                        # price value of one tick (NSE equities: 0.05)
+    volume_mode: Literal["updown", "total", "delta"] = "updown"   # Volume: Up/Down | Total | Delta
+    value_area_pct: float = 70.0                   # Value Area Volume
 
 
 MASource = Literal["open", "high", "low", "close", "volume", "hl2", "hlc3", "ohlc4", "hlcc4"]
@@ -85,7 +89,9 @@ class Filter3Params(BaseModel):
     enabled: bool = True
     ce: CEParams = Field(default_factory=CEParams)
     vp: VPParams = Field(default_factory=VPParams)
-    above_poc_rule: Literal["close", "open_close"] = "close"
+    above_poc_rule: Literal["close", "open_close"] = "close"   # candle must close beyond POC ("close") or open AND close ("open_close")
+    # True: F3 (5m Chandelier + POC) is judged only on COMPLETED 5-minute candles, even in tick mode; False: on the forming candle
+    wait_for_candle_close: bool = True
     use_heikin_ashi: bool = True
 
 

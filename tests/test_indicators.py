@@ -154,3 +154,21 @@ def test_ribbon_per_ma_specs_and_migration():
     old = RibbonParams.model_validate({"lengths": [10, 30], "kind": "EMA", "source": "high"})
     assert [(m.length, m.kind, m.source) for m in old.mas] == [(10, "EMA", "high"), (30, "EMA", "high")]
     assert RibbonParams().lengths == [20, 50, 100, 200]
+
+
+def test_volume_profile_frvp_options_default_matches_old_and_new_modes_work():
+    import numpy as np
+    import pandas as pd
+    idx = pd.date_range("2026-01-01 09:15", periods=30, freq="5min")
+    rng = np.random.default_rng(1)
+    c = 100 + rng.normal(0, 1, 30).cumsum()
+    df = pd.DataFrame({"open": c + rng.normal(0, .3, 30), "close": c, "high": c + 1, "low": c - 1,
+                       "volume": rng.integers(100, 1000, 30).astype(float)}, index=idx)
+    base = volume_profile(df, 24, 70)
+    assert volume_profile(df, 24, 70, "rows", 0.05, "updown").poc == base.poc          # Up/Down == old behaviour
+    assert volume_profile(df, 24, 70, "rows", 0.05, "total").poc == base.poc
+    assert sum(r["up"] + r["down"] for r in base.rows) == pytest.approx(df["volume"].sum())
+    ticks = volume_profile(df, 20, 70, "ticks", 0.05)                                  # 20 ticks x 0.05 = Rs 1 per row
+    assert len(ticks.rows) == int(np.ceil((df["high"].max() - df["low"].min()) / 1.0))
+    delta = volume_profile(df, 24, 70, "rows", 0.05, "delta")
+    assert delta.low <= delta.val <= delta.poc <= delta.vah <= delta.high

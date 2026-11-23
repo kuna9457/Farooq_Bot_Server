@@ -149,7 +149,7 @@ def filter1(daily: pd.DataFrame, side: Side, p: Filter1Params) -> FilterResult:
                                 {"ce_dir": int(ce["dir"].iloc[-1])})
         anchor = int(sig_idx[-1])
         anchor_ts = chart.index[anchor]
-        vp = volume_profile(chart.iloc[anchor:], p.vp.rows, p.vp.value_area_pct)
+        vp = volume_profile(chart.iloc[anchor:], p.vp.rows, p.vp.value_area_pct, p.vp.layout, p.vp.tick_size, p.vp.volume_mode)
         last = chart.iloc[-1]
         if side == "BUY":
             ok = last["open"] > vp.vah and last["close"] > vp.vah
@@ -226,7 +226,7 @@ def prev_day_poc(prev_day_5m: pd.DataFrame, p: Filter3Params, ha_context: pd.Dat
         bars = ha.loc[prev_day_5m.index.intersection(ha.index)]
     else:
         bars = prev_day_5m
-    vp = volume_profile(bars, p.vp.rows, p.vp.value_area_pct)
+    vp = volume_profile(bars, p.vp.rows, p.vp.value_area_pct, p.vp.layout, p.vp.tick_size, p.vp.volume_mode)
     if vp is None:
         return None
     return {"poc": r2(vp.poc), "vah": r2(vp.vah), "val": r2(vp.val),

@@ -92,7 +92,7 @@ async def build_chart(symbol: str, tf: str, side: str, p: StrategyParams) -> dic
         idx = np.flatnonzero(ce[col].to_numpy())
         if len(idx):
             a = int(idx[-1])
-            vp = volume_profile(chart.iloc[a:], f1.vp.rows, f1.vp.value_area_pct)
+            vp = volume_profile(chart.iloc[a:], f1.vp.rows, f1.vp.value_area_pct, f1.vp.layout, f1.vp.tick_size, f1.vp.volume_mode)
             out["anchor_time"] = times[a]
             out["profile"] = vp.to_dict(include_rows=True)
             out["levels"] += [{"price": round(vp.vah, 2), "title": "VAH (anchored)", "color": "#3b82f6"},

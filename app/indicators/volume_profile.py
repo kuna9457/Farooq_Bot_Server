@@ -29,7 +29,11 @@ class VolumeProfile:
         return d
 
 
-def volume_profile(df: pd.DataFrame, rows: int = 24, value_area_pct: float = 70.0) -> VolumeProfile | None:
+def volume_profile(df: pd.DataFrame, rows: int = 24, value_area_pct: float = 70.0, layout: str = "rows",
+                   tick_size: float = 0.05, volume_mode: str = "updown") -> VolumeProfile | None:
+    """TradingView FRVP inputs: `layout` "rows" = Number Of Rows (rows = row count) | "ticks" = Ticks Per Row (rows = ticks
+    in each row, one tick = `tick_size` price units).  `volume_mode`: "updown" / "total" = total volume per row (same POC and
+    value area); "delta" = rows ranked by |up volume - down volume| (a bar is "up" when close >= open)."""
     if df is None or df.empty:
         return None
     lo = float(df["low"].min())
@@ -40,22 +44,31 @@ def volume_profile(df: pd.DataFrame, rows: int = 24, value_area_pct: float = 70.
         v = float(df["volume"].sum())
         return VolumeProfile(lo, hi, lo, lo, hi, v, [{"price_low": lo, "price_high": hi, "volume": v}])
 
+    if layout == "ticks":
+        height = max(rows, 1) * max(tick_size, 1e-9)
+        rows = int(min(max(np.ceil((hi - lo) / height), 1), 2000))
+    rows = max(int(rows), 1)
     edges = np.linspace(lo, hi, rows + 1)
-    vols = np.zeros(rows)
+    up_v = np.zeros(rows)
+    dn_v = np.zeros(rows)
     bl = df["low"].to_numpy(float)
     bh = df["high"].to_numpy(float)
     bv = df["volume"].to_numpy(float)
-    for l, h, v in zip(bl, bh, bv):
+    is_up = (df["close"].to_numpy(float) >= df["open"].to_numpy(float)) if {"open", "close"} <= set(df.columns)         else np.ones(len(df), dtype=bool)
+    for l, h, v, up_bar in zip(bl, bh, bv, is_up):
         if not v or np.isnan(v):
             continue
+        tgt = up_v if up_bar else dn_v
         if h <= l:  # doji/flat bar: all volume into its row
             idx = min(int((l - lo) / (hi - lo) * rows), rows - 1)
-            vols[idx] += v
+            tgt[idx] += v
             continue
         overlap = np.clip(np.minimum(edges[1:], h) - np.maximum(edges[:-1], l), 0, None)
         tot = overlap.sum()
         if tot > 0:
-            vols += v * overlap / tot
+            tgt += v * overlap / tot
+    total_vols = up_v + dn_v
+    vols = np.abs(up_v - dn_v) if volume_mode == "delta" else total_vols
 
     total = vols.sum()
     poc_i = int(np.argmax(vols))
@@ -75,6 +88,6 @@ def volume_profile(df: pd.DataFrame, rows: int = 24, value_area_pct: float = 70.
             acc += vols[dn]
     vah = float(edges[up + 1])
     val = float(edges[dn])
-    row_list = [{"price_low": float(edges[i]), "price_high": float(edges[i + 1]), "volume": float(vols[i])}
-                for i in range(rows)]
-    return VolumeProfile(poc=poc, vah=vah, val=val, low=lo, high=hi, total_volume=float(total), rows=row_list)
+    row_list = [{"price_low": float(edges[i]), "price_high": float(edges[i + 1]), "volume": float(total_vols[i]),
+                 "up": float(up_v[i]), "down": float(dn_v[i])} for i in range(rows)]
+    return VolumeProfile(poc=poc, vah=vah, val=val, low=lo, high=hi, total_volume=float(total_vols.sum()), rows=row_list)

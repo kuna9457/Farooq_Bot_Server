@@ -81,3 +81,20 @@ def test_engine_on_tick_throttle_and_filter(monkeypatch):
         await asyncio.sleep(0.05)
         assert len(calls) == 1
     asyncio.run(run())
+
+
+def test_f3_waits_for_candle_close_even_in_tick_mode():
+    bars = _bars()
+    daily = bars.resample("1D").agg({"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"}).dropna()
+    daily.index = daily.index.tz_localize(None).tz_localize(IST)
+    day = pd.Timestamp("2026-11-16", tz=IST)
+    now = pd.Timestamp("2026-11-16 11:02:10", tz=IST)           # the 11:00 candle is still forming
+    seen = {}
+    for wait in (True, False):
+        p = StrategyParams(filter3={"wait_for_candle_close": wait})
+        prep = prepare_day(daily[daily.index < day], bars[bars.index < day], "BUY", p)
+        out = tick_evaluate(daily[daily.index < day], bars[bars.index < now.floor("5min")], 123.4, now, "BUY", None, p, prep)
+        seen[wait] = out["res"]["F3"]["values"]["candle_time"]
+        assert out["res"]["price"] == 123.4                     # F2 keeps using the live tick either way
+    assert seen[True].startswith("2026-11-16T10:55")            # last COMPLETED candle
+    assert seen[False].startswith("2026-11-16T11:00")           # the forming candle
