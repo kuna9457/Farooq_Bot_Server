@@ -27,6 +27,7 @@ async def lifespan(app: FastAPI):
     await log_event("info", "main", f"Backend started (data={s.data_provider}, mock_db={dbmod.using_mock})")
     if s.enable_scheduler:
         asyncio.create_task(start_scheduler())
+        engine.attach_tick_feed()
         engine.start_ltp_loop(s.ltp_poll_seconds)
     yield
     if scheduler.running:
@@ -39,6 +40,8 @@ app.add_middleware(CORSMiddleware, allow_origins=get_settings().cors_list, allow
 app.include_router(auth.router)
 app.include_router(routes.api)
 app.include_router(routes.public)
+# short redirect URL for the SmartAPI app form: https://<host>/angel  (same handler as /api/broker/angel/callback)
+app.add_api_route("/angel", routes.angel_callback, methods=["GET"], include_in_schema=False)
 
 
 @app.get("/health")

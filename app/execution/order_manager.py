@@ -75,34 +75,21 @@ class OrderManager:
                 await log_event("error", "orders", f"{symbol} ENTRY order failed: {e}")
                 return None
             price = float(res["avg_price"])
-            sl, target = self._levels(side, price, r, context)
             now = datetime.now(timezone.utc)
             await db().orders.insert_one({"date": today_str(), "ts": now, "symbol": symbol, "side": side, "qty": qty,
                                           "purpose": "ENTRY", "order_id": res["order_id"], "status": res["status"],
                                           "avg_price": price, "mode": mode, "broker": bname})
             pos = {"date": today_str(), "symbol": symbol, "side": side, "qty": qty, "entry_price": price,
-                   "entry_time": now, "sl": sl, "target": target, "mode": mode, "broker": bname,
+                   "entry_time": now, "mode": mode, "broker": bname,
                    "status": "OPEN", "entry_order_id": res["order_id"], "ltp": price, "unrealized": 0.0,
                    "context": context or {}}
             ins = await db().positions.insert_one(pos)
             pos["_id"] = ins.inserted_id
             await db().signals.insert_one({"date": today_str(), "ts": now, "symbol": symbol, "side": side,
                                            "type": "ENTRY", "price": price, "reason": "F1+F2+F3 passed"})
-            await log_event("info", "orders", f"ENTRY {side} {qty} {symbol} @ {price:.2f} ({mode}) SL {sl} TGT {target}")
+            await log_event("info", "orders", f"ENTRY {side} {qty} {symbol} @ {price:.2f} ({mode})")
             await hub.broadcast("position_update", clean(pos))
             return pos
-
-    @staticmethod
-    def _levels(side, price, r, ctx):
-        sl = target = None
-        sgn = 1 if side == "BUY" else -1
-        if r.stop_loss_type == "percent" and r.stop_loss_pct > 0:
-            sl = round(price * (1 - sgn * r.stop_loss_pct / 100), 2)
-        elif r.stop_loss_type == "ce_stop" and ctx:
-            sl = (ctx.get("F3") or {}).get("values", {}).get("ce_stop")
-        if r.target_pct > 0:
-            target = round(price * (1 + sgn * r.target_pct / 100), 2)
-        return sl, target
 
     # --------------------------------------------------------------------------------- exit
     async def exit(self, pos: dict, ltp: float, reason: str) -> dict | None:

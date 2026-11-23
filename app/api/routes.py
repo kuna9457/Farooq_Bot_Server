@@ -9,6 +9,7 @@ from pydantic import BaseModel
 
 from ..backtest.engine import run_backtest
 from ..config import get_settings
+from ..core import watchlist as wl
 from ..core.events import log_event
 from ..core.scheduler import jobs_info, reschedule_from_params
 from ..core.state import get_params, get_runtime, save_params, update_runtime
@@ -31,7 +32,8 @@ public = APIRouter(prefix="/api")   # broker OAuth callbacks (browser redirects,
 async def status():
     from .. import db as dbmod
     rt = await get_runtime()
-    return {"runtime": rt, "mock_db": dbmod.using_mock, "data_provider": market_data.provider.name,
+    return {"runtime": rt, "selection_mode": (await get_params()).selection_mode, "mock_db": dbmod.using_mock,
+            "data_provider": market_data.provider.name,
             "market_open": market_open_now(), "now_ist": now_ist().isoformat(), "engine": engine.status,
             "jobs": jobs_info(),
             "brokers": {b: await token_status(b) for b in ("angel", "upstox", "kite")}}
@@ -59,14 +61,29 @@ async def filter_history(symbol: str, date_: str | None = Query(None, alias="dat
 
 
 # ============================================================================ engine controls
+async def _require_screener(what: str) -> None:
+    if (await get_params()).selection_mode == "watchlist":
+        raise HTTPException(400, f"{what} is disabled: the bot is in watchlist mode (Settings -> Stock selection)")
+
+
 @api.post("/engine/scan")
 async def run_scan():
+    await _require_screener("The stock screener")
     return clean(await engine.pre_market_scan())
 
 
 @api.post("/engine/regime")
 async def run_regime():
+    await _require_screener("The Nifty regime")
     return clean(await engine.decide_regime())
+
+
+@api.post("/engine/start")
+async def run_start():
+    """Watchlist mode: start the bot now (the scheduler does this by itself at the start time, 09:30 by default)."""
+    if (await get_params()).selection_mode != "watchlist":
+        raise HTTPException(400, "Start is only used in watchlist mode - in screener mode use Run scan / Decide regime")
+    return clean(await engine.start_watchlist())
 
 
 @api.post("/engine/evaluate")
@@ -93,6 +110,57 @@ async def resume():
     await update_runtime(halted_date=None, engine_enabled=True)
     await log_event("info", "engine", "Auto-trading resumed")
     return await get_runtime()
+
+
+# ============================================================================ watchlist
+class WatchIn(BaseModel):
+    symbol: str
+    side: str
+
+
+async def _watchlist_changed() -> list[dict]:
+    """Push the new list into today's session (watchlist mode) so the dashboard and the engine see it at once."""
+    if (await get_params()).selection_mode == "watchlist":
+        await engine.sync_watchlist()
+    return clean(await wl.list_items())
+
+
+@api.get("/watchlist")
+async def watchlist_get():
+    return clean(await wl.list_items())
+
+
+@api.get("/watchlist/search")
+async def watchlist_search(q: str = ""):
+    try:
+        return await wl.search(q)
+    except wl.WatchlistError as e:
+        raise HTTPException(503, str(e)) from e
+
+
+@api.post("/watchlist")
+async def watchlist_add(body: WatchIn):
+    try:
+        item = await wl.add_item(body.symbol, body.side)
+    except wl.WatchlistError as e:
+        raise HTTPException(400, str(e)) from e
+    await log_event("info", "watchlist", f"{item['symbol']} added to watchlist as {item['side']}")
+    return {"item": item, "items": await _watchlist_changed()}
+
+
+@api.delete("/watchlist/{symbol}")
+async def watchlist_remove(symbol: str):
+    if not await wl.remove_item(symbol):
+        raise HTTPException(404, "Not on the watchlist")
+    await log_event("info", "watchlist", f"{wl.normalize_symbol(symbol)} removed from watchlist")
+    return {"items": await _watchlist_changed()}
+
+
+@api.delete("/watchlist")
+async def watchlist_clear():
+    n = await wl.clear_items()
+    await log_event("info", "watchlist", f"Watchlist cleared ({n} stocks)")
+    return {"items": await _watchlist_changed()}
 
 
 # ============================================================================ chart
@@ -417,6 +485,7 @@ class BacktestIn(BaseModel):
     capital: float = 1_000_000
     params: StrategyParams | None = None
     name: str = ""
+    watchlist: list[WatchIn] | None = None     # watchlist mode: stocks to test (default: the saved watchlist)
 
 
 @api.post("/backtest/run")
@@ -424,12 +493,28 @@ async def backtest_run(body: BacktestIn):
     if body.end < body.start:
         raise HTTPException(400, "end < start")
     p = body.params or await get_params()
+    wl_items: list[dict] | None = None
+    if p.selection_mode == "watchlist":
+        raw = [{"symbol": w.symbol, "side": w.side} for w in body.watchlist] if body.watchlist else await wl.list_items()
+        wl_items, seen = [], set()
+        for w in raw:
+            try:
+                sym, sd = await wl.validate_entry(w["symbol"], w["side"])
+            except wl.WatchlistError as e:
+                raise HTTPException(400, str(e)) from e
+            if sym not in seen:
+                seen.add(sym)
+                wl_items.append({"symbol": sym, "side": sd})
+        if not wl_items:
+            raise HTTPException(400, "The watchlist is empty - add stocks on the Watchlist page, or list stocks for this backtest")
     doc = {"name": body.name or f"{body.start}→{body.end}", "start": body.start.isoformat(), "end": body.end.isoformat(),
            "capital": body.capital, "params": p.model_dump(), "status": "QUEUED", "progress": 0,
            "data_provider": market_data.provider.name, "created_at": datetime.now(timezone.utc)}
+    if wl_items is not None:
+        doc["watchlist"] = wl_items
     ins = await db().backtest_runs.insert_one(doc)
     rid = str(ins.inserted_id)
-    asyncio.create_task(run_backtest(rid, p, body.start, body.end, body.capital))
+    asyncio.create_task(run_backtest(rid, p, body.start, body.end, body.capital, wl_items))
     return {"run_id": rid}
 
 

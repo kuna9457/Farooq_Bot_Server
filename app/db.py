@@ -33,6 +33,7 @@ async def connect() -> AsyncIOMotorDatabase:
 
 async def _ensure_indexes(db: AsyncIOMotorDatabase) -> None:
     try:
+        await db.watchlist.create_index("symbol", unique=True)
         await db.candles.create_index([("symbol", 1), ("tf", 1), ("ts", 1)], unique=True)
         await db.daily_sessions.create_index("date", unique=True)
         await db.filter_states.create_index([("date", 1), ("symbol", 1)])

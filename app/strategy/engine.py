@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time as pytime
 from datetime import datetime, time, timezone
 
 import pandas as pd
 
 from ..core.events import hub, log_event
+from ..core import watchlist
 from ..core.state import get_params, get_runtime, update_runtime
 from ..data.market_data import completed_5m, market_data, now_ist
 from ..data.universe import NIFTY_INDEX, get_universe, refresh_fundamentals
@@ -15,6 +17,7 @@ from ..db import clean, db
 from ..execution.order_manager import order_manager, today_str
 from .evaluator import evaluate, prepare_day
 from .filters import decide_regime, exit_signal_5m, month_extreme_flags, pick_candidates
+from .params import StrategyParams
 
 log = logging.getLogger("engine")
 
@@ -28,6 +31,44 @@ def market_open_now() -> bool:
     return n.weekday() < 5 and time(9, 15) <= n.time() <= time(15, 30)
 
 
+def is_active(session: dict | None, side: str, p: StrategyParams) -> bool:
+    """Is `side` tradable today? Watchlist mode: always (once started), unless that side is switched off in settings.
+    Screener mode: only the side chosen by the Nifty regime."""
+    regime = (session or {}).get("regime")
+    if regime == "WATCHLIST":
+        return side in p.sides_enabled
+    return side == regime
+
+
+def with_forming_bar(bars_all: pd.DataFrame, price: float, now: pd.Timestamp) -> pd.DataFrame:
+    """Completed 5m bars + the still-forming bar updated with the latest tick (open/high/low from the provider's partial
+    bar when it has one, else seeded by the tick; close = tick price)."""
+    done = completed_5m(bars_all, now)
+    t0 = now.floor("5min")
+    if bars_all is not None and not bars_all.empty and t0 in bars_all.index:
+        b = bars_all.loc[t0]
+        o, h, l, v = float(b["open"]), float(b["high"]), float(b["low"]), float(b["volume"])
+    else:
+        o = h = l = price
+        v = 0.0
+    row = pd.DataFrame([{"open": o, "high": max(h, price), "low": min(l, price), "close": price, "volume": v}],
+                       index=pd.DatetimeIndex([t0]))
+    return pd.concat([done, row])
+
+
+def tick_evaluate(daily: pd.DataFrame, bars_all: pd.DataFrame, price: float, now: pd.Timestamp, side: str | None,
+                  open_side: str | None, p: StrategyParams, prep: dict | None) -> dict:
+    """Pure: F1/F2/F3 for candidate `side` and the exit flip for an open position, on the forming candle."""
+    hist = with_forming_bar(bars_all, price, now)
+    out: dict = {"hist": hist, "res": None, "exit": False}
+    if side and prep is not None:
+        out["res"] = evaluate(daily, hist, now.date(), side, p, prep)
+    if open_side:
+        flip, _ = exit_signal_5m(hist.iloc[-300:], open_side, p.filter3)
+        out["exit"] = bool(flip)
+    return out
+
+
 class Engine:
     def __init__(self):
         self.ltps: dict[str, float] = {}
@@ -35,7 +76,16 @@ class Engine:
         self._prep_date: str | None = None
         self._busy = asyncio.Lock()
         self._ltp_task: asyncio.Task | None = None
-        self.status = {"last_scan": None, "last_regime": None, "last_eval": None, "last_ltp": None}
+        self.status = {"last_scan": None, "last_regime": None, "last_eval": None, "last_ltp": None,
+                       "eval_mode": "tick", "tick_active": False, "last_tick_eval": None, "tick_evals": 0}
+        # ---- per-tick evaluation state
+        self._pcache: tuple[float, StrategyParams | None] = (0.0, None)
+        self._scache: tuple[float, dict | None] = (0.0, None)
+        self._tick_cands: dict[str, str] = {}      # symbol -> side (today's active candidates)
+        self._tick_pos: set[str] = set()           # symbols with an open position
+        self._tick_last: dict[str, float] = {}
+        self._tick_busy: set[str] = set()
+        self._tick_written: dict[str, tuple[float, tuple]] = {}
 
     # ------------------------------------------------------------------------------ session doc
     async def session(self, date: str | None = None) -> dict | None:
@@ -84,6 +134,33 @@ class Engine:
             await log_event("info", "scan", f"Scan done: BUY {[r['symbol'] for r in buys]} | SELL {[r['symbol'] for r in sells]}")
             return s
 
+    # ------------------------------------------------------------------------------ watchlist mode (no scan, no regime)
+    async def sync_watchlist(self) -> dict:
+        """Copy the manual watchlist into today's session as the BUY / SELL candidate lists (no regime is decided)."""
+        items = await watchlist.list_items()
+
+        def cand(i: dict) -> dict:
+            return {"symbol": i["symbol"], "name": i.get("name"), "side": i["side"], "source": "watchlist"}
+        buys = [cand(i) for i in items if i["side"] == "BUY"]
+        sells = [cand(i) for i in items if i["side"] == "SELL"]
+        return await self._save_session(buy_candidates=buys, sell_candidates=sells, mode="watchlist",
+                                        watchlist_synced_at=datetime.now(timezone.utc))
+
+    async def start_watchlist(self) -> dict:
+        """The 09:30 start in watchlist mode: lock in today's watchlist and let the filters / entries run."""
+        s = await self.sync_watchlist()
+        now = datetime.now(timezone.utc)
+        s = await self._save_session(regime="WATCHLIST", regime_at=now, started_at=now)
+        self.status["last_regime"] = now
+        buys = [c["symbol"] for c in s.get("buy_candidates", [])]
+        sells = [c["symbol"] for c in s.get("sell_candidates", [])]
+        if buys or sells:
+            await log_event("info", "engine", f"Bot started - watching BUY {buys} | SELL {sells}")
+        else:
+            await log_event("warning", "engine", "Bot started but the watchlist is empty - add stocks on the Watchlist page")
+        await hub.broadcast("regime_decided", {"regime": "WATCHLIST", "change": None})
+        return s
+
     # ------------------------------------------------------------------------------ 09:30 regime
     async def decide_regime(self) -> dict:
         p = await get_params()
@@ -116,11 +193,14 @@ class Engine:
         return s
 
     # ------------------------------------------------------------------------------ candidates
-    async def active_candidates(self, s: dict | None = None) -> list[dict]:
+    async def active_candidates(self, s: dict | None = None, p: StrategyParams | None = None) -> list[dict]:
         s = s or await self.session()
         if not s:
             return []
         regime = s.get("regime")
+        if regime == "WATCHLIST":
+            p = p or await get_params()
+            return [c for c in s.get("buy_candidates", []) + s.get("sell_candidates", []) if is_active(s, c["side"], p)]
         if regime == "BUY":
             return s.get("buy_candidates", [])
         if regime == "SELL":
@@ -148,7 +228,7 @@ class Engine:
             if not s:
                 return []
             cands = (s.get("buy_candidates", []) + s.get("sell_candidates", [])) if include_inactive \
-                else await self.active_candidates(s)
+                else await self.active_candidates(s, p)
             results = []
             for c in cands:
                 sym, side = c["symbol"], c["side"]
@@ -162,7 +242,7 @@ class Engine:
                     log.exception("evaluate %s", sym)
                     res = {"F1": {"status": "ERROR", "reason": str(e)}, "F2": {"status": "ERROR", "reason": str(e)},
                            "F3": {"status": "ERROR", "reason": str(e)}, "all_passed": False, "price": None}
-                active = side == s.get("regime")
+                active = is_active(s, side, p)
                 doc = {"date": today_str(), "symbol": sym, "side": side, "active": active, **res,
                        "setup": prep.get("setup"), "poc": prep.get("poc"),
                        "evaluated_at": datetime.now(timezone.utc)}
@@ -208,17 +288,8 @@ class Engine:
         self.ltps.update(ltps)
         self.status["last_ltp"] = datetime.now(timezone.utc)
         positions = await order_manager.mark_to_market(ltps)
+        await self._refresh_tick_state(s, positions)
         p = await get_params()
-        # software stop-loss / target
-        for pos in positions:
-            ltp = ltps.get(pos["symbol"])
-            if ltp is None:
-                continue
-            long = pos["side"] == "BUY"
-            if pos.get("sl") and ((long and ltp <= pos["sl"]) or (not long and ltp >= pos["sl"])):
-                await order_manager.exit(pos, ltp, f"Stop-loss {pos['sl']}")
-            elif pos.get("target") and ((long and ltp >= pos["target"]) or (not long and ltp <= pos["target"])):
-                await order_manager.exit(pos, ltp, f"Target {pos['target']}")
         pnl = await order_manager.day_pnl()
         await hub.broadcast("tick", {"ltp": ltps, "pnl": pnl, "positions": clean(await order_manager.open_positions())})
         # daily loss limit
@@ -249,6 +320,106 @@ class Engine:
     def start_ltp_loop(self, interval: float) -> None:
         if self._ltp_task is None or self._ltp_task.done():
             self._ltp_task = asyncio.create_task(self.ltp_loop(interval))
+
+    # ------------------------------------------------------------------------------ per-tick evaluation
+    async def _params_cached(self) -> StrategyParams:
+        t, p = self._pcache
+        if p is None or pytime.monotonic() - t > 5:
+            p = await get_params()
+            self._pcache = (pytime.monotonic(), p)
+        return p
+
+    async def _session_cached(self) -> dict | None:
+        t, v = self._scache
+        if pytime.monotonic() - t > 5:
+            v = await self.session()
+            self._scache = (pytime.monotonic(), v)
+        return v
+
+    def attach_tick_feed(self) -> None:
+        """Hook the Angel WebSocket so every tick can trigger an evaluation."""
+        from ..execution import angel
+        angel.feed_ws.on_tick = self.on_tick
+
+    async def _refresh_tick_state(self, session: dict | None, positions: list[dict]) -> None:
+        p = await self._params_cached()
+        from ..execution import angel
+        active = p.eval_mode == "tick" and angel.feed_ws.connected
+        self.status["eval_mode"] = p.eval_mode
+        self.status["tick_active"] = active
+        self._tick_cands = {c["symbol"]: c["side"] for c in await self.active_candidates(session, p)}
+        self._tick_pos = {x["symbol"] for x in positions}
+        self.attach_tick_feed()
+
+    def on_tick(self, symbol: str, price: float) -> None:
+        """Called by the WebSocket for every tick (sync, cheap). Spawns a throttled evaluation task."""
+        self.ltps[symbol] = price
+        if symbol not in self._tick_cands and symbol not in self._tick_pos:
+            return
+        if not self.status.get("tick_active") or symbol in self._tick_busy or not market_open_now():
+            return
+        now = pytime.monotonic()
+        gap = self._pcache[1].tick_interval_sec if self._pcache[1] else 1.0
+        if now - self._tick_last.get(symbol, 0.0) < gap:
+            return
+        self._tick_last[symbol] = now
+        self._tick_busy.add(symbol)
+        asyncio.get_running_loop().create_task(self._tick_eval(symbol, price))
+
+    async def _tick_eval(self, symbol: str, price: float) -> None:
+        try:
+            p = await self._params_cached()
+            if p.eval_mode != "tick":
+                return
+            s = await self._session_cached()
+            side = self._tick_cands.get(symbol)
+            open_side = next((x["side"] for x in await order_manager.open_positions() if x["symbol"] == symbol), None)
+            if not side and not open_side:
+                return
+            now = now_ist()
+            prep = await self._prepare(symbol, side, p) if side else None
+            daily = await market_data.completed_daily(symbol)
+            bars = await market_data.intraday_5m(symbol, days=10, ttl=30)
+            out = await asyncio.to_thread(tick_evaluate, daily, bars, price, now, side, open_side, p, prep)
+            res = out["res"]
+            self.status["last_tick_eval"] = datetime.now(timezone.utc)
+            self.status["tick_evals"] += 1
+
+            if res is not None:
+                active = is_active(s, side, p)
+                await self._persist_tick(symbol, side, active, res, prep or {})
+                if (active and res["all_passed"] and not open_side and now.time() < _t(p.risk.last_entry_time)
+                        and now.time() >= _t(p.run_start_time)):
+                    ok, _why = await order_manager.can_enter(symbol)   # silent pre-check (no log spam per tick)
+                    if ok:
+                        await log_event("info", "engine", f"{symbol}: all filters passed on tick @ {price:.2f}")
+                        await order_manager.enter(symbol, side, price, context=res)
+            if open_side and out["exit"]:
+                pos = next((x for x in await order_manager.open_positions() if x["symbol"] == symbol), None)
+                if pos:
+                    await order_manager.exit(pos, price, f"Chandelier 5m {'SELL' if open_side == 'BUY' else 'BUY'} signal (tick)")
+        except Exception as e:  # noqa: BLE001
+            log.warning("tick eval %s failed: %s", symbol, e)
+        finally:
+            self._tick_busy.discard(symbol)
+
+    async def _persist_tick(self, symbol: str, side: str, active: bool, res: dict, prep: dict) -> None:
+        """Store + broadcast the latest filter state (on change, else at most every 3 s)."""
+        sig = (res["F1"]["status"], res["F2"]["status"], res["F3"]["status"], res["all_passed"])
+        last_t, last_sig = self._tick_written.get(symbol, (0.0, ()))
+        now = pytime.monotonic()
+        if sig == last_sig and now - last_t < 3:
+            return
+        self._tick_written[symbol] = (now, sig)
+        doc = {"date": today_str(), "symbol": symbol, "side": side, "active": active, **res,
+               "setup": prep.get("setup"), "poc": prep.get("poc"), "evaluated_at": datetime.now(timezone.utc),
+               "source": "tick"}
+        await db().filter_states.update_one({"date": doc["date"], "symbol": symbol}, {"$set": doc}, upsert=True)
+        if sig != last_sig:
+            await db().filter_history.insert_one(
+                {k: doc[k] for k in ("date", "symbol", "side", "all_passed", "price")}
+                | {"ts": doc["evaluated_at"], "F1": sig[0], "F2": sig[1], "F3": sig[2], "source": "tick"})
+        await hub.broadcast("filter_update", clean(doc))
 
     # ------------------------------------------------------------------------------ square-off & EOD
     async def square_off(self, reason: str = "Time square-off") -> int:

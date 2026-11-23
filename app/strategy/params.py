@@ -93,9 +93,6 @@ class RiskParams(BaseModel):
     capital_per_trade: float = 100000.0
     max_open_positions: int = 3
     one_trade_per_stock_per_day: bool = True
-    stop_loss_type: Literal["none", "ce_stop", "percent"] = "percent"
-    stop_loss_pct: float = 1.0
-    target_pct: float = 0.0                   # 0 = no target
     square_off_time: str = "15:15"
     last_entry_time: str = "14:45"
     daily_loss_limit: float = 5000.0          # stop new entries & square off when day P&L <= -limit (0 = off)
@@ -103,6 +100,14 @@ class RiskParams(BaseModel):
 
 
 class StrategyParams(BaseModel):
+    # "watchlist": no 08:30 scan and no Nifty-regime rule - the user picks the stocks (and their side) by hand and the
+    #              bot starts evaluating them at `start_time`.   "screener": the original scan + Nifty regime workflow.
+    selection_mode: Literal["watchlist", "screener"] = "watchlist"
+    start_time: str = "09:30"                  # watchlist mode: when the bot starts evaluating / allowing entries
+    # "tick": re-run F1/F2/F3 + the exit check on every live WebSocket tick (forming 5m candle included; needs the Angel
+    #         feed, otherwise the bot falls back to bar_close).  "bar_close": only when a 5-minute candle closes.
+    eval_mode: Literal["tick", "bar_close"] = "tick"
+    tick_interval_sec: float = Field(default=1.0, ge=0.2, le=30)   # min seconds between evaluations per stock
     scan: ScanParams = Field(default_factory=ScanParams)
     regime: RegimeParams = Field(default_factory=RegimeParams)
     filter1: Filter1Params = Field(default_factory=Filter1Params)
@@ -110,3 +115,8 @@ class StrategyParams(BaseModel):
     filter3: Filter3Params = Field(default_factory=Filter3Params)
     risk: RiskParams = Field(default_factory=RiskParams)
     sides_enabled: list[Literal["BUY", "SELL"]] = Field(default_factory=lambda: ["BUY", "SELL"])
+
+    @property
+    def run_start_time(self) -> str:
+        """HH:MM when the day's trading logic starts (watchlist start, or the regime decision in screener mode)."""
+        return self.start_time if self.selection_mode == "watchlist" else self.regime.decision_time

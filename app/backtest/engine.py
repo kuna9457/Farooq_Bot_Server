@@ -1,10 +1,15 @@
 """Bar-by-bar backtester. Re-uses the exact filter functions of the live engine.
 
+Two stock-selection modes (same switch as the live bot, `selection_mode`):
+  * watchlist (default): the user's stocks, each with its own BUY / SELL side, are tested every trading day from the
+    start time (09:30). No scan and no Nifty regime.
+  * screener: the original 08:30 scan + Nifty-points regime.
+
 No look-ahead rules:
   * 08:30 scan uses daily bars strictly before day D.
   * Regime uses the Nifty 5m bar that CLOSES at the decision time (default 09:25 bar -> 09:30).
   * Filters are evaluated at each 5m bar close; entries/exits fill at the NEXT bar's REAL open (+slippage).
-  * Stop-loss / target are checked intrabar on real high/low.
+  * No stop-loss / target: positions exit on the opposite 5m Chandelier signal (or the time square-off).
 """
 from __future__ import annotations
 
@@ -37,17 +42,26 @@ def _t(s: str) -> time:
 
 
 class Backtester:
-    def __init__(self, run_id: str, p: StrategyParams, start: date, end: date, capital: float):
+    def __init__(self, run_id: str, p: StrategyParams, start: date, end: date, capital: float,
+                 watchlist: list[dict] | None = None):
         self.run_id, self.p, self.start, self.end, self.capital = run_id, p, start, end, capital
+        self.watch_mode = p.selection_mode == "watchlist"
+        self.wl = watchlist or []
         self.trades: list[dict] = []
         self.days: list[dict] = []
         self.filter_stats = {"F1": [0, 0], "F2": [0, 0], "F3": [0, 0]}  # [pass, evaluated]
 
     # ------------------------------------------------------------------ data loading (async)
     async def load(self, progress) -> None:
-        universe = await get_universe()
-        self.symbols = [u["symbol"] for u in universe]
-        self.shares = await refresh_fundamentals()
+        if self.watch_mode:
+            if not self.wl:
+                raise RuntimeError("The watchlist is empty - add stocks on the Watchlist page (or pick Screener mode)")
+            self.symbols = [w["symbol"] for w in self.wl]
+            self.shares = {}
+        else:
+            universe = await get_universe()
+            self.symbols = [u["symbol"] for u in universe]
+            self.shares = await refresh_fundamentals()
         self.daily: dict[str, pd.DataFrame] = {}
         sem = asyncio.Semaphore(6)
 
@@ -57,12 +71,15 @@ class Backtester:
                     self.daily[s] = await market_data.daily(s)
                 except Exception as e:  # noqa: BLE001
                     log.warning("daily %s: %s", s, e)
-        await asyncio.gather(*[ld(s) for s in self.symbols + [NIFTY_INDEX]])
+        await asyncio.gather(*[ld(s) for s in self.symbols + ([] if self.watch_mode else [NIFTY_INDEX])])
         await progress(10, "Daily data loaded")
         warm = self.start - timedelta(days=12)
-        self.nifty5 = await market_data.history_5m(NIFTY_INDEX, warm, self.end)
-        if self.nifty5.empty:
-            raise RuntimeError("No Nifty 5m data for the range (yfinance only has ~60 days of 5m history)")
+        if self.watch_mode:
+            self.nifty5 = pd.DataFrame()        # the Nifty index is not used in watchlist mode
+        else:
+            self.nifty5 = await market_data.history_5m(NIFTY_INDEX, warm, self.end)
+            if self.nifty5.empty:
+                raise RuntimeError("No Nifty 5m data for the range (yfinance only has ~60 days of 5m history)")
         self.bars5: dict[str, pd.DataFrame] = {}
         # 5m history is loaded lazily only for stocks that become candidates (see _bars5)
         self._warm = warm
@@ -78,6 +95,16 @@ class Backtester:
                 done += 1
                 await progress(10 + int(30 * done / max(1, len(symbols))), f"5m data {done}/{len(symbols)}")
         await asyncio.gather(*[ld(s) for s in symbols if s not in self.bars5])
+
+    def plan_days_watchlist(self) -> list[tuple[date, list[dict], list[dict], dict]]:
+        """Watchlist mode: every day on which at least one watchlist stock has 5m data is a trading day, and the same
+        BUY / SELL lists apply on each of them."""
+        days = sorted({d for s in self.symbols if not self.bars5.get(s, pd.DataFrame()).empty
+                       for d in self.bars5[s].index.date if self.start <= d <= self.end})
+        buys = [{"symbol": w["symbol"]} for w in self.wl if w["side"] == "BUY"]
+        sells = [{"symbol": w["symbol"]} for w in self.wl if w["side"] == "SELL"]
+        info = {"watchlist": len(self.wl)}
+        return [(D, buys, sells, info) for D in days]
 
     def plan_days(self) -> list[tuple[date, list[dict], list[dict], dict]]:
         """Run the 08:30 scan for each trading day (pure, cheap)."""
@@ -108,22 +135,25 @@ class Backtester:
     # ------------------------------------------------------------------ simulation (sync, run in thread)
     def simulate(self, plan) -> None:
         p, r = self.p, self.p.risk
-        dec_t = _t(p.regime.decision_time)
+        dec_t = _t(p.run_start_time)           # watchlist: bot start (09:30) | screener: regime decision time
         sq_t, last_entry_t = _t(r.square_off_time), _t(r.last_entry_time)
         slip = r.slippage_pct / 100
-        nd = self.daily[NIFTY_INDEX]
+        nd = None if self.watch_mode else self.daily[NIFTY_INDEX]
         for D, buys, sells, info in plan:
             cut = pd.Timestamp(D, tz=IST)
-            nprev = nd[nd.index < cut]
-            nday = self.nifty5[self.nifty5.index.date == D]
-            dec_bar = nday[nday.index + pd.Timedelta(minutes=5) <= pd.Timestamp.combine(D, dec_t).tz_localize(IST)]
-            if nprev.empty or dec_bar.empty:
-                continue
-            change = float(dec_bar["close"].iloc[-1] - nprev["close"].iloc[-1])
-            regime = decide_regime(change, p.regime)
-            if regime in ("BUY", "SELL") and regime not in p.sides_enabled:
-                regime = "NO_TRADE"
-            day = {"date": D.isoformat(), "nifty_change": round(change, 2), "regime": regime,
+            if self.watch_mode:
+                change, regime = None, "WATCHLIST"
+            else:
+                nprev = nd[nd.index < cut]
+                nday = self.nifty5[self.nifty5.index.date == D]
+                dec_bar = nday[nday.index + pd.Timedelta(minutes=5) <= pd.Timestamp.combine(D, dec_t).tz_localize(IST)]
+                if nprev.empty or dec_bar.empty:
+                    continue
+                change = float(dec_bar["close"].iloc[-1] - nprev["close"].iloc[-1])
+                regime = decide_regime(change, p.regime)
+                if regime in ("BUY", "SELL") and regime not in p.sides_enabled:
+                    regime = "NO_TRADE"
+            day = {"date": D.isoformat(), "nifty_change": None if change is None else round(change, 2), "regime": regime,
                    "buy_candidates": [x["symbol"] for x in buys], "sell_candidates": [x["symbol"] for x in sells],
                    "trades": 0, "net_pnl": 0.0, "scan": info, "stocks": []}
             self.days.append(day)
@@ -131,23 +161,30 @@ class Backtester:
             recs: dict[str, dict] = {}
             for sd, lst in (("BUY", buys), ("SELL", sells)):
                 for rank, c in enumerate(lst, 1):
+                    if self.watch_mode:
+                        active = sd in p.sides_enabled
+                        note = "" if active else f"Not traded: {sd} side is switched off in Settings"
+                    else:
+                        active = sd == regime
+                        note = "" if active else ("Not traded: regime is NO TRADE" if regime == "NO_TRADE" else f"Not traded: {regime} day")
                     recs[(sd, c["symbol"])] = {
-                        "symbol": c["symbol"], "side": sd, "rank": rank,
+                        "symbol": c["symbol"], "side": sd, "rank": None if self.watch_mode else rank,
                         "market_cap_cr": round((c.get("market_cap") or 0) / 1e7),
                         "last_close": c.get("last_close"),
                         "month_level": c.get("month_high_level") if sd == "BUY" else c.get("month_low_level"),
-                        "active": sd == regime, "note": "" if sd == regime else
-                        ("Not traded: regime is NO TRADE" if regime == "NO_TRADE" else f"Not traded: {regime} day"),
+                        "active": active, "note": note,
                         "F1": None, "F2": None, "F3": None, "signal_time": None, "trades": []}
             day["stocks"] = list(recs.values())
             if regime == "NO_TRADE":
                 continue
-            cands = buys if regime == "BUY" else sells
-            side = regime
+            cands = [(sd, c) for sd, lst in (("BUY", buys), ("SELL", sells)) for c in lst if recs[(sd, c["symbol"])]["active"]]
             ctx = {}
-            for c in cands:
+            for side, c in cands:
                 s = c["symbol"]
                 rec = recs[(side, s)]
+                if self.daily.get(s) is None or self.daily[s].empty:
+                    rec["note"] = "No daily data for this stock"
+                    continue
                 b5 = self.bars5.get(s)
                 if b5 is None or b5.empty:
                     rec["note"] = "No 5-minute data for this stock"
@@ -161,7 +198,7 @@ class Backtester:
                 prep = prepare_day(dc, before, side, p)
                 rec["setup"] = _jsonable(prep["setup"]) if prep.get("setup") else None
                 rec["poc"] = _jsonable(prep["poc"]) if prep.get("poc") else None
-                ctx[s] = {"before": before, "today": today, "daily": dc, "prep": prep,
+                ctx[s] = {"before": before, "today": today, "daily": dc, "prep": prep, "side": side,
                           "pos": None, "traded": False, "f1_logged": False, "rec": rec}
             # time grid of the day
             grid = sorted(set().union(*[set(v["today"].index) for v in ctx.values()])) if ctx else []
@@ -173,6 +210,7 @@ class Backtester:
                 # 1) execute pending orders at this bar's open
                 for s, action in pending:
                     v = ctx[s]
+                    side = v["side"]
                     if ts not in v["today"].index:
                         continue
                     o = float(v["today"].loc[ts, "open"])
@@ -180,13 +218,7 @@ class Backtester:
                         price = o * (1 + slip if side == "BUY" else 1 - slip)
                         qty = int(r.capital_per_trade // price)
                         if qty >= 1:
-                            sgn = 1 if side == "BUY" else -1
-                            sl = price * (1 - sgn * r.stop_loss_pct / 100) if r.stop_loss_type == "percent" and r.stop_loss_pct > 0 else None
-                            if r.stop_loss_type == "ce_stop":
-                                sl = v.get("ce_stop")
-                            tgt = price * (1 + sgn * r.target_pct / 100) if r.target_pct > 0 else None
-                            v["pos"] = {"symbol": s, "side": side, "qty": qty, "entry_price": price, "entry_time": ts,
-                                        "sl": sl, "target": tgt}
+                            v["pos"] = {"symbol": s, "side": side, "qty": qty, "entry_price": price, "entry_time": ts}
                             v["traded"] = True
                     elif action.startswith("EXIT") and v["pos"] is not None:
                         price = o * (1 - slip if side == "BUY" else 1 + slip)
@@ -196,20 +228,10 @@ class Backtester:
                 for s, v in ctx.items():
                     if ts not in v["today"].index:
                         continue
+                    side = v["side"]
                     bar = v["today"].loc[ts]
                     pos = v["pos"]
-                    # 2) intrabar SL / target on real prices
-                    if pos:
-                        long = side == "BUY"
-                        if pos["sl"] and ((long and bar["low"] <= pos["sl"]) or (not long and bar["high"] >= pos["sl"])):
-                            px = min(bar["open"], pos["sl"]) if long else max(bar["open"], pos["sl"])
-                            day_realized += self._close(v, float(px), ts, f"Stop-loss {pos['sl']:.2f}", day)
-                            continue
-                        if pos["target"] and ((long and bar["high"] >= pos["target"]) or (not long and bar["low"] <= pos["target"])):
-                            px = max(bar["open"], pos["target"]) if long else min(bar["open"], pos["target"])
-                            day_realized += self._close(v, float(px), ts, f"Target {pos['target']:.2f}", day)
-                            continue
-                    # 3) time square-off: exit at open of the square-off bar
+                    # 2) time square-off: exit at open of the square-off bar
                     if ts.time() >= sq_t:
                         if pos:
                             px = float(bar["open"]) * (1 - slip if side == "BUY" else 1 + slip)
@@ -218,7 +240,7 @@ class Backtester:
                     if bar_close_t < dec_t:
                         continue
                     hist = pd.concat([v["before"], v["today"][v["today"].index <= ts]]).iloc[-300:]
-                    # 4) exit signal on bar close
+                    # 3) exit signal on bar close
                     if pos:
                         flip, _ = exit_signal_5m(hist, side, p.filter3)
                         if flip and ts > pos["entry_time"]:
@@ -228,7 +250,7 @@ class Backtester:
                         continue
                     if halted or bar_close_t > last_entry_t or open_count >= r.max_open_positions:
                         continue
-                    # 5) entry evaluation (cheap filters first)
+                    # 4) entry evaluation (cheap filters first)
                     f3 = filter3(hist, v["prep"]["poc"], side, p.filter3)
                     f2 = filter2(v["prep"]["setup"], side, float(bar["close"]), p.filter2)
                     self._stat("F3", f3.passed)
@@ -300,7 +322,7 @@ class Backtester:
     def metrics(self) -> dict:
         t = pd.DataFrame(self.trades)
         days = pd.DataFrame(self.days)
-        base = {"trading_days": len(days),
+        base = {"selection_mode": self.p.selection_mode, "trading_days": len(days),
                 "buy_days": int((days["regime"] == "BUY").sum()) if len(days) else 0,
                 "sell_days": int((days["regime"] == "SELL").sum()) if len(days) else 0,
                 "no_trade_days": int((days["regime"] == "NO_TRADE").sum()) if len(days) else 0,
@@ -344,7 +366,8 @@ class Backtester:
 
 
 # ====================================================================== runner
-async def run_backtest(run_id: str, p: StrategyParams, start: date, end: date, capital: float) -> None:
+async def run_backtest(run_id: str, p: StrategyParams, start: date, end: date, capital: float,
+                       watchlist: list[dict] | None = None) -> None:
     coll = db().backtest_runs
 
     async def progress(pct, msg):
@@ -353,13 +376,21 @@ async def run_backtest(run_id: str, p: StrategyParams, start: date, end: date, c
 
     try:
         await coll.update_one({"_id": ObjectId(run_id)}, {"$set": {"status": "RUNNING"}})
-        bt = Backtester(run_id, p, start, end, capital)
+        bt = Backtester(run_id, p, start, end, capital, watchlist)
         await progress(2, "Loading data")
         await bt.load(progress)
-        plan = await asyncio.to_thread(bt.plan_days)
-        need = {c["symbol"] for _, b, s, _i in plan for c in b + s}
-        await progress(12, f"{len(plan)} trading days, {len(need)} candidate stocks")
-        await bt.preload_5m(need, progress)
+        if bt.watch_mode:
+            await progress(12, f"{len(bt.symbols)} watchlist stock(s)")
+            await bt.preload_5m(set(bt.symbols), progress)
+            plan = bt.plan_days_watchlist()
+            if not plan:
+                raise RuntimeError("No 5-minute data for the watchlist stocks in this date range "
+                                   "(yfinance only keeps ~60 days of 5m history)")
+        else:
+            plan = await asyncio.to_thread(bt.plan_days)
+            need = {c["symbol"] for _, b, s, _i in plan for c in b + s}
+            await progress(12, f"{len(plan)} trading days, {len(need)} candidate stocks")
+            await bt.preload_5m(need, progress)
         await progress(45, "Simulating")
         await asyncio.to_thread(bt.simulate, plan)
         m = await asyncio.to_thread(bt.metrics)

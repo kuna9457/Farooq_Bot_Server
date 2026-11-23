@@ -204,8 +204,9 @@ _tokens: dict[str, tuple[str, str]] = {}      # symbol -> (token, trading symbol
 _tokens_loaded = 0.0
 
 
-async def _download_tokens(wanted: set[str]) -> dict[str, tuple[str, str]]:
-    """Stream the (very large) scrip master and keep only the Nifty 50 cash symbols (low memory)."""
+async def _download_tokens(wanted: set[str] | None = None) -> dict[str, tuple[str, str]]:
+    """Stream the (very large) scrip master and keep the NSE cash (-EQ) symbols - only `wanted` ones, or all when None
+    (a few thousand small rows, so memory stays low)."""
     decoder, buf, out = json.JSONDecoder(), "", {}
     async with httpx.AsyncClient(timeout=180) as c, c.stream("GET", INSTRUMENTS_URL) as r:
         r.raise_for_status()
@@ -224,7 +225,7 @@ async def _download_tokens(wanted: set[str]) -> dict[str, tuple[str, str]]:
                 pos = end
                 if obj.get("exch_seg") == "NSE":
                     sym = obj.get("symbol", "")
-                    if sym.endswith("-EQ") and sym[:-3] in wanted:
+                    if sym.endswith("-EQ") and (wanted is None or sym[:-3] in wanted):
                         out[sym[:-3]] = (str(obj["token"]), sym)
             buf = buf[pos:]
             await asyncio.sleep(0)
@@ -232,29 +233,35 @@ async def _download_tokens(wanted: set[str]) -> dict[str, tuple[str, str]]:
 
 
 async def symbol_tokens() -> dict[str, tuple[str, str]]:
+    """symbol -> (instrument token, trading symbol) for every NSE equity (+ the Nifty index). Cached in memory for a
+    day and in Mongo for a week. The scrip master is a public file, so this works without Angel login."""
     global _tokens, _tokens_loaded
     if _tokens and time.time() - _tokens_loaded < 86400:
         return _tokens
-    from ..data.universe import NIFTY_INDEX, get_universe
-    doc = await db().app_state.find_one({"_id": "angel_instruments"})
-    uni = {u["symbol"] for u in await get_universe()}
-    fresh = False
-    if doc:
-        upd = doc["updated_at"]
-        upd = upd.replace(tzinfo=timezone.utc) if upd.tzinfo is None else upd
-        fresh = (datetime.now(timezone.utc) - upd).days < 7 and uni <= {r[0] for r in doc["rows"]}
+    doc = await db().app_state.find_one({"_id": "nse_eq_instruments"})
+    upd = doc["updated_at"] if doc else None
+    if upd is not None and upd.tzinfo is None:
+        upd = upd.replace(tzinfo=timezone.utc)
+    fresh = bool(doc and upd and (datetime.now(timezone.utc) - upd).days < 7 and len(doc.get("rows", [])) > 500)
     if fresh:
         m = {r[0]: (r[1], r[2]) for r in doc["rows"]}
     else:
         log.info("Downloading Angel One instrument master…")
-        m = await _download_tokens(uni)
-        missing = sorted(uni - set(m))
-        if missing:
-            log.warning("No Angel token for: %s", ", ".join(missing))
-        await db().app_state.update_one(
-            {"_id": "angel_instruments"},
-            {"$set": {"rows": [[k, v[0], v[1]] for k, v in m.items()], "updated_at": datetime.now(timezone.utc)}},
-            upsert=True)
+        try:
+            m = await _download_tokens(None)
+            if len(m) < 500:
+                raise AngelError(f"instrument master looked wrong ({len(m)} equities)")
+        except Exception as e:  # noqa: BLE001
+            if not (doc and doc.get("rows")):
+                raise AngelError(f"Could not load the NSE instrument list: {e}") from e
+            log.warning("Instrument master download failed (%s) - using the older cached copy", e)
+            m = {r[0]: (r[1], r[2]) for r in doc["rows"]}
+        else:
+            await db().app_state.update_one(
+                {"_id": "nse_eq_instruments"},
+                {"$set": {"rows": [[k, v[0], v[1]] for k, v in m.items()], "updated_at": datetime.now(timezone.utc)}},
+                upsert=True)
+    from ..data.universe import NIFTY_INDEX
     m[NIFTY_INDEX] = NIFTY_TOKEN
     _tokens, _tokens_loaded = m, time.time()
     return m
@@ -279,6 +286,7 @@ class AngelFeed:
         self._task: asyncio.Task | None = None
         self._ws = None
         self._restart = False
+        self.on_tick = None                       # optional callback(symbol, price) fired for every tick
 
     def reset(self) -> None:
         """New session tokens -> drop the socket so it reconnects with them."""
@@ -357,6 +365,11 @@ class AngelFeed:
         if sym and ltp_paise > 0:
             self.ltp[sym] = ltp_paise / 100.0
             self.ts[sym] = time.time()
+            if self.on_tick is not None:
+                try:
+                    self.on_tick(sym, self.ltp[sym])
+                except Exception:  # noqa: BLE001
+                    log.exception("on_tick handler failed")
 
 
 feed_ws = AngelFeed()

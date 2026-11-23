@@ -25,14 +25,21 @@ async def _is_trading_day() -> bool:
 
 
 async def job_scan():
+    if (await get_params()).selection_mode == "watchlist":
+        return   # watchlist mode: no screener
     await engine.pre_market_scan()
 
 
 async def job_regime():
+    """Start-of-day job: watchlist mode -> start the bot on the manual watchlist; screener mode -> decide the regime."""
+    p = await get_params()
     if not await _is_trading_day():
-        await log_event("info", "scheduler", "No market data today (holiday?) — skipping regime")
+        await log_event("info", "scheduler", "No market data today (holiday?) — skipping start")
         return
-    await engine.decide_regime()
+    if p.selection_mode == "watchlist":
+        await engine.start_watchlist()
+    else:
+        await engine.decide_regime()
 
 
 async def job_evaluate():
@@ -63,7 +70,7 @@ async def _square_off_time_job():
 
 async def start_scheduler():
     p = await get_params()
-    rh, rm = map(int, p.regime.decision_time.split(":"))
+    rh, rm = map(int, p.run_start_time.split(":"))
     scheduler.add_job(job_scan, CronTrigger(day_of_week="mon-fri", hour=8, minute=30, timezone=TZ), id="scan",
                       replace_existing=True, misfire_grace_time=3600)
     scheduler.add_job(job_regime, CronTrigger(day_of_week="mon-fri", hour=rh, minute=rm, second=10, timezone=TZ),
@@ -84,21 +91,25 @@ async def catch_up():
     if n.weekday() >= 5:
         return
     s = await engine.session()
-    if n.time() >= time(8, 30) and not (s and s.get("scanned_at")):
+    p = await get_params()
+    if p.selection_mode != "watchlist" and n.time() >= time(8, 30) and not (s and s.get("scanned_at")):
         await log_event("info", "scheduler", "Catch-up: running missed pre-market scan")
         await engine.pre_market_scan()
         s = await engine.session()
-    p = await get_params()
-    rh, rm = map(int, p.regime.decision_time.split(":"))
-    if time(rh, rm) <= n.time() and not (s and s.get("regime")):
-        await log_event("info", "scheduler", "Catch-up: deciding missed regime")
+    rh, rm = map(int, p.run_start_time.split(":"))
+    regime = (s or {}).get("regime")
+    # watchlist mode must (re)start unless today's session is already a watchlist one - a leftover screener regime
+    # (BUY / SELL / NO_TRADE from before the mode switch) would otherwise leave the watchlist inactive
+    pending = regime != "WATCHLIST" if p.selection_mode == "watchlist" else not regime
+    if time(rh, rm) <= n.time() and pending:
+        await log_event("info", "scheduler", "Catch-up: running missed start-of-day job")
         await job_regime()
 
 
 async def reschedule_from_params():
     if scheduler.running:
         p = await get_params()
-        rh, rm = map(int, p.regime.decision_time.split(":"))
+        rh, rm = map(int, p.run_start_time.split(":"))
         scheduler.reschedule_job("regime", trigger=CronTrigger(day_of_week="mon-fri", hour=rh, minute=rm, second=10, timezone=TZ))
         await _square_off_time_job()
 
