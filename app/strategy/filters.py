@@ -233,8 +233,11 @@ def prev_day_poc(prev_day_5m: pd.DataFrame, p: Filter3Params, ha_context: pd.Dat
             "date": prev_day_5m.index[0].date().isoformat()}
 
 
-def filter3(bars_5m: pd.DataFrame, poc_info: dict | None, side: Side, p: Filter3Params) -> FilterResult:
-    """bars_5m: recent COMPLETED 5m bars (several days for CE warm-up), last row = latest closed candle."""
+def filter3(bars_5m: pd.DataFrame, poc_info: dict | None, side: Side, p: Filter3Params,
+            reentry_after: pd.Timestamp | None = None) -> FilterResult:
+    """bars_5m: recent COMPLETED 5m bars (several days for CE warm-up), last row = latest closed candle.
+    reentry_after: tz-aware time of the previous exit in this stock today (None = no earlier trade). When set and
+    p.reentry_requires_new_signal, the latest CE signal in the trade direction must be on a candle that closed after it."""
     if not p.enabled:
         return FilterResult("F3", "DISABLED", "Filter disabled")
     if poc_info is None:
@@ -259,7 +262,14 @@ def filter3(bars_5m: pd.DataFrame, poc_info: dict | None, side: Side, p: Filter3
             "candle_time": chart.index[-1].isoformat()}
     reason = (f"CE 5m {'BUY' if d == 1 else 'SELL'} {'✔' if ce_ok else '✘'} | "
               f"candle {last['close']:.2f} {word} POC {poc:.2f} {'✔' if pos_ok else '✘'}")
-    return FilterResult("F3", "PASS" if (ce_ok and pos_ok) else "FAIL", reason, vals)
+    fresh_ok = True
+    if reentry_after is not None and p.reentry_requires_new_signal:
+        sig_idx = np.flatnonzero(ce["buy" if side == "BUY" else "sell"].to_numpy())
+        sig_ts = chart.index[int(sig_idx[-1])] if len(sig_idx) else None
+        fresh_ok = sig_ts is not None and sig_ts + pd.Timedelta(minutes=5) > reentry_after
+        vals["last_signal_time"] = sig_ts.isoformat() if sig_ts is not None else None
+        reason += f" | new {side} signal after last exit {'✔' if fresh_ok else '✘ (waiting)'}"
+    return FilterResult("F3", "PASS" if (ce_ok and pos_ok and fresh_ok) else "FAIL", reason, vals)
 
 
 def exit_signal_5m(bars_5m: pd.DataFrame, side: Side, p: Filter3Params) -> tuple[bool, dict]:

@@ -57,17 +57,28 @@ def with_forming_bar(bars_all: pd.DataFrame, price: float, now: pd.Timestamp) ->
 
 
 def tick_evaluate(daily: pd.DataFrame, bars_all: pd.DataFrame, price: float, now: pd.Timestamp, side: str | None,
-                  open_side: str | None, p: StrategyParams, prep: dict | None) -> dict:
-    """Pure: F1/F2/F3 for candidate `side` and the exit flip for an open position, on the forming candle."""
+                  open_side: str | None, p: StrategyParams, prep: dict | None,
+                  reentry_after: pd.Timestamp | None = None, entry_ts: pd.Timestamp | None = None) -> dict:
+    """Pure: F1/F2/F3 for candidate `side` and the exit flip for an open position.
+    With filter3.wait_for_candle_close, both the F3 entry check and the exit flip use CLOSED 5m candles only, so a
+    flip that disappears before the candle closes neither exits the trade nor lets it re-enter on the next tick."""
     hist = with_forming_bar(bars_all, price, now)
+    closed = completed_5m(bars_all, now) if p.filter3.wait_for_candle_close else None
     out: dict = {"hist": hist, "res": None, "exit": False}
     if side and prep is not None:
-        f3_bars = completed_5m(bars_all, now) if p.filter3.wait_for_candle_close else None   # F3 only on closed candles
-        out["res"] = evaluate(daily, hist, now.date(), side, p, prep, f3_bars)
+        out["res"] = evaluate(daily, hist, now.date(), side, p, prep, closed, reentry_after)
     if open_side:
-        flip, _ = exit_signal_5m(hist.iloc[-300:], open_side, p.filter3)
-        out["exit"] = bool(flip)
+        xb = closed if closed is not None else hist
+        flip, _ = exit_signal_5m(xb.iloc[-300:], open_side, p.filter3)
+        # the flip must be on a candle that closed after the entry (never exit on the candle we entered from)
+        fresh = entry_ts is None or (not xb.empty and xb.index[-1] + pd.Timedelta(minutes=5) > entry_ts)
+        out["exit"] = bool(flip and fresh)
     return out
+
+
+def _entry_ts(pos: dict) -> pd.Timestamp:
+    et = pd.Timestamp(pos["entry_time"])
+    return (et if et.tzinfo else et.tz_localize("UTC")).tz_convert("Asia/Kolkata")
 
 
 class Engine:
@@ -238,7 +249,8 @@ class Engine:
                     prep = await self._prepare(sym, side, p)
                     daily = await market_data.completed_daily(sym)
                     bars = completed_5m(await market_data.intraday_5m(sym, days=10))
-                    res = evaluate(daily, bars, now_ist().date(), side, p, prep)
+                    res = evaluate(daily, bars, now_ist().date(), side, p, prep,
+                                   reentry_after=await self._reentry_after(sym))
                 except Exception as e:  # noqa: BLE001
                     log.exception("evaluate %s", sym)
                     res = {"F1": {"status": "ERROR", "reason": str(e)}, "F2": {"status": "ERROR", "reason": str(e)},
@@ -268,13 +280,17 @@ class Engine:
             try:
                 bars = completed_5m(await market_data.intraday_5m(pos["symbol"], days=10))
                 flip, info = exit_signal_5m(bars.iloc[-300:], pos["side"], p.filter3)
-                et = pd.Timestamp(pos["entry_time"])
-                entry_ts = (et if et.tzinfo else et.tz_localize("UTC")).tz_convert("Asia/Kolkata")
+                entry_ts = _entry_ts(pos)
                 if flip and not bars.empty and bars.index[-1] + pd.Timedelta(minutes=5) > entry_ts:
                     price = self.ltps.get(pos["symbol"]) or float(bars["close"].iloc[-1])
                     await order_manager.exit(pos, price, f"Chandelier 5m {'SELL' if pos['side'] == 'BUY' else 'BUY'} signal")
             except Exception as e:  # noqa: BLE001
                 log.warning("exit check %s failed: %s", pos["symbol"], e)
+
+    async def _reentry_after(self, symbol: str) -> pd.Timestamp | None:
+        """Last exit time of `symbol` today (IST) - F3 then needs a fresh signal after it before re-entering."""
+        t = await order_manager.last_exit_time(symbol)
+        return pd.Timestamp(t).tz_convert("Asia/Kolkata") if t else None
 
     # ------------------------------------------------------------------------------ LTP loop
     async def ltp_tick(self) -> None:
@@ -374,14 +390,17 @@ class Engine:
                 return
             s = await self._session_cached()
             side = self._tick_cands.get(symbol)
-            open_side = next((x["side"] for x in await order_manager.open_positions() if x["symbol"] == symbol), None)
+            open_pos = next((x for x in await order_manager.open_positions() if x["symbol"] == symbol), None)
+            open_side = open_pos["side"] if open_pos else None
             if not side and not open_side:
                 return
             now = now_ist()
             prep = await self._prepare(symbol, side, p) if side else None
             daily = await market_data.completed_daily(symbol)
             bars = await market_data.intraday_5m(symbol, days=10, ttl=30)
-            out = await asyncio.to_thread(tick_evaluate, daily, bars, price, now, side, open_side, p, prep)
+            reentry = await self._reentry_after(symbol) if side and not open_side else None
+            out = await asyncio.to_thread(tick_evaluate, daily, bars, price, now, side, open_side, p, prep,
+                                          reentry, _entry_ts(open_pos) if open_pos else None)
             res = out["res"]
             self.status["last_tick_eval"] = datetime.now(timezone.utc)
             self.status["tick_evals"] += 1

@@ -35,6 +35,16 @@ class OrderManager:
             q["mode"] = mode
         return [p async for p in db().positions.find(q)]
 
+    async def last_exit_time(self, symbol: str) -> datetime | None:
+        """UTC (tz-aware) exit time of this stock's most recent closed trade today in the current mode, else None."""
+        rt = await get_runtime()
+        t = await db().trades.find_one({"date": today_str(), "symbol": symbol, "mode": rt["mode"]},
+                                       sort=[("exit_time", -1)])
+        if not t or not t.get("exit_time"):
+            return None
+        et = t["exit_time"]
+        return et if et.tzinfo else et.replace(tzinfo=timezone.utc)
+
     # --------------------------------------------------------------------------------- risk
     async def can_enter(self, symbol: str) -> tuple[bool, str]:
         rt = await get_runtime()
@@ -86,7 +96,7 @@ class OrderManager:
             ins = await db().positions.insert_one(pos)
             pos["_id"] = ins.inserted_id
             await db().signals.insert_one({"date": today_str(), "ts": now, "symbol": symbol, "side": side,
-                                           "type": "ENTRY", "price": price, "reason": "F1+F2+F3 passed"})
+                                           "type": "ENTRY", "price": price, "reason": "All enabled filters passed"})
             await log_event("info", "orders", f"ENTRY {side} {qty} {symbol} @ {price:.2f} ({mode})")
             await hub.broadcast("position_update", clean(pos))
             return pos

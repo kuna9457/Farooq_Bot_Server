@@ -245,13 +245,14 @@ class Backtester:
                         flip, _ = exit_signal_5m(hist, side, p.filter3)
                         if flip and ts > pos["entry_time"]:
                             pending.append((s, "EXIT:Chandelier 5m opposite signal"))
+                            v["exit_signal_close"] = ts + pd.Timedelta(minutes=5)   # re-entry needs a signal after this
                         continue
                     if v["traded"] and r.one_trade_per_stock_per_day:
                         continue
                     if halted or bar_close_t > last_entry_t or open_count >= r.max_open_positions:
                         continue
                     # 4) entry evaluation (cheap filters first)
-                    f3 = filter3(hist, v["prep"]["poc"], side, p.filter3)
+                    f3 = filter3(hist, v["prep"]["poc"], side, p.filter3, v.get("exit_signal_close"))
                     f2 = filter2(v["prep"]["setup"], side, float(bar["close"]), p.filter2)
                     self._stat("F3", f3.passed)
                     self._stat("F2", f2.passed)

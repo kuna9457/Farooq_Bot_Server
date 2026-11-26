@@ -92,13 +92,16 @@ class Filter3Params(BaseModel):
     above_poc_rule: Literal["close", "open_close"] = "close"   # candle must close beyond POC ("close") or open AND close ("open_close")
     # True: F3 (5m Chandelier + POC) is judged only on COMPLETED 5-minute candles, even in tick mode; False: on the forming candle
     wait_for_candle_close: bool = True
+    # after a trade in a stock exits, the next entry in that stock needs a NEW Chandelier signal in the trade direction
+    # (printed after the exit) plus the POC close confirmation - not just the CE state still being on that side
+    reentry_requires_new_signal: bool = True
     use_heikin_ashi: bool = True
 
 
 class RiskParams(BaseModel):
     capital_per_trade: float = 100000.0
     max_open_positions: int = 3
-    one_trade_per_stock_per_day: bool = True
+    one_trade_per_stock_per_day: bool = False
     square_off_time: str = "15:15"
     last_entry_time: str = "14:45"
     daily_loss_limit: float = 5000.0          # stop new entries & square off when day P&L <= -limit (0 = off)
