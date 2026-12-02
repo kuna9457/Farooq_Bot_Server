@@ -129,3 +129,12 @@ class StrategyParams(BaseModel):
     def run_start_time(self) -> str:
         """HH:MM when the day's trading logic starts (watchlist start, or the regime decision in screener mode)."""
         return self.start_time if self.selection_mode == "watchlist" else self.regime.decision_time
+
+
+def f3_only(p: StrategyParams) -> StrategyParams:
+    """The product runs one setup: stocks from the manual watchlist, judged by Filter 3 only. Applied wherever params
+    are loaded / saved, so older saved settings with F1 / F2 / screener switched on cannot bring them back."""
+    return p.model_copy(update={"selection_mode": "watchlist",
+                                "filter1": p.filter1.model_copy(update={"enabled": False}),
+                                "filter2": p.filter2.model_copy(update={"enabled": False}),
+                                "filter3": p.filter3.model_copy(update={"enabled": True})})

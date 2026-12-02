@@ -19,7 +19,7 @@ from ..execution.brokers import BrokerError, PaperBroker, get_broker
 from ..execution.order_manager import order_manager, today_str
 from ..execution.tokens import clear_token, save_token, token_status
 from ..strategy.engine import engine, market_open_now
-from ..strategy.params import StrategyParams
+from ..strategy.params import StrategyParams, f3_only
 from .auth import current_user
 from .charts import build_chart
 
@@ -492,7 +492,7 @@ class BacktestIn(BaseModel):
 async def backtest_run(body: BacktestIn):
     if body.end < body.start:
         raise HTTPException(400, "end < start")
-    p = body.params or await get_params()
+    p = f3_only(body.params) if body.params else await get_params()
     wl_items: list[dict] | None = None
     if p.selection_mode == "watchlist":
         raw = [{"symbol": w.symbol, "side": w.side} for w in body.watchlist] if body.watchlist else await wl.list_items()

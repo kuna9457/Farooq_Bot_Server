@@ -1,4 +1,6 @@
 """Chart payloads for the UI (TradingView Lightweight Charts). Times are IST wall-clock encoded as UTC seconds."""
+from datetime import time
+
 import numpy as np
 import pandas as pd
 
@@ -6,6 +8,7 @@ from ..data.market_data import completed_5m, market_data, now_ist
 from ..indicators import chandelier_exit, heikin_ashi, ma_ribbon, volume_profile
 from ..strategy.evaluator import prepare_day
 from ..strategy.filters import resample, with_partial_bar
+from ..strategy.engine import market_open_now, with_forming_bar
 from ..strategy.params import StrategyParams
 
 
@@ -43,8 +46,17 @@ def _ce_payload(chart, times, ce):
 async def build_chart(symbol: str, tf: str, side: str, p: StrategyParams) -> dict:
     out: dict = {"symbol": symbol, "tf": tf, "side": side, "levels": []}
     if tf == "5m":
-        bars = completed_5m(await market_data.intraday_5m(symbol, days=10))
-        today = now_ist().date()
+        raw = await market_data.intraday_5m(symbol, days=10)
+        now = now_ist()
+        today = now.date()
+        bars = completed_5m(raw, now)
+        # live chart: during market hours add the still-forming candle from the latest feed price (this call also
+        # subscribes the symbol on the WebSocket, so the dashboard receives its ticks)
+        price = (await market_data.ltp([symbol])).get(symbol)
+        forming = (price is not None and market_open_now() and now.time() < time(15, 30)
+                   and not raw.empty and bool((raw.index.date == today).any()))
+        if forming:
+            bars = with_forming_bar(raw, price, now)
         days = sorted(set(bars.index.date))
         before = bars[bars.index.date < (today if today in days else days[-1] if days else today)]
         prep = prepare_day(await market_data.completed_daily(symbol), before, side, p)
@@ -54,6 +66,8 @@ async def build_chart(symbol: str, tf: str, side: str, p: StrategyParams) -> dic
         chart, ce, real = chart.iloc[show], ce.iloc[show], bars.iloc[show]
         times = _ts(chart.index)
         out.update(_ce_payload(chart, times, ce))
+        out["heikin_ashi"] = p.filter3.use_heikin_ashi
+        out["forming_time"] = times[-1] if forming and times else None
         if prep.get("poc"):
             pc = prep["poc"]
             out["levels"] += [{"price": pc["poc"], "title": f"POC ({pc['date']})", "color": "#f59e0b"},

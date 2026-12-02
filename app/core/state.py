@@ -2,7 +2,7 @@
 from datetime import datetime, timezone
 
 from ..db import db
-from ..strategy.params import StrategyParams
+from ..strategy.params import StrategyParams, f3_only
 
 RUNTIME_DEFAULTS = {
     "mode": "paper",              # paper | live
@@ -25,10 +25,11 @@ async def update_runtime(**changes) -> dict:
 
 async def get_params() -> StrategyParams:
     doc = await db().strategy_config.find_one({"active": True}, sort=[("version", -1)])
-    return StrategyParams(**doc["params"]) if doc else StrategyParams()
+    return f3_only(StrategyParams(**doc["params"]) if doc else StrategyParams())
 
 
 async def save_params(params: StrategyParams, note: str = "") -> int:
+    params = f3_only(params)
     last = await db().strategy_config.find_one({}, sort=[("version", -1)])
     version = (last["version"] + 1) if last else 1
     await db().strategy_config.update_many({"active": True}, {"$set": {"active": False}})
